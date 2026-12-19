@@ -254,7 +254,7 @@ function decide(hole, board){
 
   let text, cls, say, sub = '';
   if (handBet[hk] !== undefined && handBet[hk] !== 99 && handBet[hk] < stage) {
-    text = 'Жди'; cls = 'check'; say = 'Ставка уже сделана, жди'; sub = 'Ты уже поставил в этой раздаче';
+    text = 'Ставка сделана'; cls = 'check'; say = 'Дальше ничего не делай, жди вскрытия'; sub = 'По правилам после ставки в этой раздаче решений больше нет — ждём вскрытия';
   } else if (stage === 0) {
     const b = preflop(hole);
     text = b ? '4× ставка' : 'Чек'; cls = b ? 'bet' : 'check'; say = b ? 'Ставь четыре икса' : 'Чек';
@@ -287,6 +287,7 @@ Reply ONLY with JSON: {"hole":["..",".."],"board":[...]}`;
 const video = $('video');
 const canvas = document.createElement('canvas');
 let running = false, busy = false, timer = null, keyIdx = -1;
+const deadProv = new Set();
 
 async function startCamera(){
   const s = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:{ ideal:'environment' }, width:{ ideal:1920 } }, audio:false });
@@ -301,14 +302,55 @@ function grab(){
   return canvas.toDataURL('image/jpeg', 0.75).split(',')[1];
 }
 
+
+const API_URL = {
+  cerebras:'https://api.cerebras.ai/v1/chat/completions',
+  groq:'https://api.groq.com/openai/v1/chat/completions',
+  openai:'https://api.openai.com/v1/chat/completions',
+  grok:'https://api.x.ai/v1/chat/completions',
+  glm:'https://api.z.ai/api/paas/v4/chat/completions'
+};
+// один запрос к ИИ с перебором ключей по кругу при лимите/оплате
+async function askAI(prov, model, keys, img, signal){
+  let res;
+  for (let n = 0; n < keys.length; n++) {
+    keyIdx = (keyIdx + 1) % keys.length;
+    const key = keys[keyIdx];
+    if (prov === 'gemini') {
+      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method:'POST', signal, headers:{ 'Content-Type':'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({
+          contents:[{ parts:[ { text: PROMPT }, { inline_data:{ mime_type:'image/jpeg', data: img } } ] }],
+          generationConfig:{ temperature:0, responseMimeType:'application/json' }
+        })
+      });
+    } else {
+      const body = { model, messages:[{ role:'user', content:[
+        { type:'text', text: PROMPT },
+        { type:'image_url', image_url:{ url:'data:image/jpeg;base64,' + img } }
+      ]}] };
+      if (prov === 'cerebras' || prov === 'groq') { body.temperature = 0; body.reasoning_effort = 'none'; }
+      if (prov === 'glm') body.thinking = { type:'disabled' };
+      if (prov === 'openai') { body.response_format = { type:'json_object' }; body.messages[0].content[1].image_url.detail = 'high'; }
+      const send = () => fetch(API_URL[prov], { method:'POST', signal,
+        headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + key }, body: JSON.stringify(body) });
+      res = await send();
+      if (res.status === 400 && (body.reasoning_effort || body.thinking)) {   // параметр «без раздумий» не принят
+        delete body.reasoning_effort; delete body.thinking;
+        res = await send();
+      }
+    }
+    if (![401,402,403,429].includes(res.status)) return res;   // ок или другая ошибка — дальше не перебираем
+  }
+  return res;
+}
+
 async function scan(){
   if (busy) return;               // не шлём новый кадр, пока не пришёл ответ на прошлый
   const keys = $('key').value.split(',').map(k => k.trim()).filter(Boolean);
   if (!keys.length) { setStatus('Вставь ключ API в настройках'); $('settings').open = true; return; }
   if (!video.videoWidth) return;
   busy = true;
-  keyIdx = (keyIdx + 1) % keys.length;
-  let key = keys[keyIdx];
   const prov = $('prov').value;
   const model = $('model').value.trim() || DEF_MODEL[prov];
   const ctrl = new AbortController();
@@ -316,55 +358,26 @@ async function scan(){
   try {
     const t0 = performance.now();
     const img = grab();
-    let res;
-    if (prov !== 'gemini') {
-      const url = {
-        cerebras:'https://api.cerebras.ai/v1/chat/completions',
-        groq:'https://api.groq.com/openai/v1/chat/completions',
-        openai:'https://api.openai.com/v1/chat/completions',
-        grok:'https://api.x.ai/v1/chat/completions',
-        glm:'https://api.z.ai/api/paas/v4/chat/completions'
-      }[prov];
-      const body = {
-        model,
-        messages:[{ role:'user', content:[
-          { type:'text', text: PROMPT },
-          { type:'image_url', image_url:{ url:'data:image/jpeg;base64,' + img } }
-        ]}]
-      };
-      if (prov === 'cerebras') { body.temperature = 0; body.reasoning_effort = 'none'; }
-      if (prov === 'groq') { body.reasoning_effort = 'none'; body.temperature = 0; }   // без «раздумий» — быстрее
-      if (prov === 'glm') body.thinking = { type:'disabled' };   // без долгого «раздумья», как в Otus
-      if (prov === 'openai') { body.response_format = { type:'json_object' }; body.messages[0].content[1].image_url.detail = 'high'; }
-      const send = () => fetch(url, {
-        method:'POST', signal: ctrl.signal,
-        headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + keys[keyIdx] },
-        body: JSON.stringify(body)
-      });
-      res = await send();
-      // модель не приняла параметр «без раздумий» — повторяем без него
-      if (res.status === 400 && (body.reasoning_effort || body.thinking)) {
-        delete body.reasoning_effort; delete body.thinking;
-        res = await send();
-      }
-      // упёрлись в лимит одного ключа — пробуем остальные по кругу
-      for (let n = 1; res.status === 429 && n < keys.length; n++) {
-        keyIdx = (keyIdx + 1) % keys.length;
-        res = await send();
-      }
-    } else {
-      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-        method:'POST', signal: ctrl.signal,
-        headers:{ 'Content-Type':'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify({
-          contents:[{ parts:[ { text: PROMPT }, { inline_data:{ mime_type:'image/jpeg', data: img } } ] }],
-          generationConfig:{ temperature:0, responseMimeType:'application/json' }
-        })
-      });
+    // пробуем выбранный ИИ; если его ключи не пускают (нет оплаты/лимит) — переходим на следующий, где есть ключ
+    const order = [prov, ...Object.keys(DEF_MODEL).filter(p => p !== prov)];
+    let res, usedProv = prov, lastErr = '';
+    for (const p of order) {
+      if (deadProv.has(p)) continue;
+      const pk = p === prov ? keys : (store.get('gk_'+p) || '').split(',').map(k => k.trim()).filter(Boolean);
+      if (!pk.length) continue;
+      const pm = p === prov ? model : (store.get('gm_'+p) || DEF_MODEL[p]);
+      res = await askAI(p, pm, pk, img, ctrl.signal);
+      usedProv = p;
+      if (res.ok) break;
+      lastErr = p + ' ' + res.status + ': ' + (await res.clone().text()).slice(0,120);
+      if ([401,402,403].includes(res.status)) deadProv.add(p);   // ключи этого ИИ не работают — больше не дёргаем
+      else break;                                                  // другая ошибка — показываем как есть
     }
-    if (!res.ok) { setStatus('Ошибка ' + res.status + ': ' + (await res.text()).slice(0,200)); return; }
+    if (!res) { setStatus('Нет рабочего ключа: ' + lastErr); return; }
+    if (usedProv !== prov && res.ok) setStatus('Работаю через ' + usedProv + ' (' + prov + ' не пустил)');
+    if (!res.ok) { setStatus('Ошибка ' + (lastErr || res.status + ': ' + (await res.text()).slice(0,200))); return; }
     const data = await res.json();
-    const txt = prov !== 'gemini'
+    const txt = usedProv !== 'gemini'
       ? (data?.choices?.[0]?.message?.content || '')
       : (data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '');
     const clean = txt.replace(/<think>[\s\S]*?<\/think>/g,'').replace(/```json|```/g,'').trim();
@@ -373,7 +386,7 @@ async function scan(){
     try { parsed = JSON.parse(m ? m[0] : clean); } catch(e) { setStatus('Не понял ответ: ' + txt.slice(0,120)); return; }
     const hole = (parsed.hole || []).map(normCard).filter(Boolean);
     const board = (parsed.board || []).map(normCard).filter(Boolean);
-    setStatus('Ответ за ' + Math.round(performance.now() - t0) + ' мс');
+    setStatus('Ответ за ' + Math.round(performance.now() - t0) + ' мс · ' + usedProv);
     const all = [...hole, ...board];
     const valid = hole.length === 2 && [0,3,5].includes(board.length) && new Set(all).size === all.length;
     renderCards($('hole'), hole);
