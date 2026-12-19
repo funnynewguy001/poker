@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Холдем помощник</title>
+<style>
+  :root { --bg:#0e1116; --card:#1a1f27; --text:#e9edf2; --muted:#8a94a3; --accent:#3ddc84; --warn:#ffb020; --bad:#ff5d5d; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,system-ui,sans-serif; padding:12px 16px calc(16px + env(safe-area-inset-bottom)); }
+  h1 { font-size:18px; margin:4px 0 10px; color:var(--muted); font-weight:600; }
+  .wrap { max-width:520px; margin:0 auto; }
+  video { width:100%; border-radius:12px; background:#000; aspect-ratio:4/3; object-fit:cover; display:block; }
+  .advice { margin:12px 0 6px; padding:18px; border-radius:14px; background:var(--card); text-align:center; font-size:34px; font-weight:800; min-height:84px; }
+  .advice.bet { color:var(--accent); } .advice.check { color:var(--warn); } .advice.fold { color:var(--bad); }
+  .sub { text-align:center; color:var(--muted); font-size:14px; min-height:20px; }
+  .row { display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin:10px 0; }
+  .c { background:#fff; color:#111; border-radius:8px; padding:6px 8px; font-size:22px; font-weight:700; min-width:46px; text-align:center; }
+  .c.red { color:#d01818; }
+  .lbl { color:var(--muted); font-size:12px; text-align:center; text-transform:uppercase; letter-spacing:.05em; }
+  button { width:100%; padding:16px; border:0; border-radius:12px; font-size:18px; font-weight:700; background:var(--accent); color:#05210f; margin-top:8px; }
+  button.secondary { background:var(--card); color:var(--text); }
+  details { margin-top:14px; background:var(--card); border-radius:12px; padding:10px 14px; }
+  summary { color:var(--muted); font-size:15px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:10px 0 4px; }
+  input { width:100%; padding:10px; border-radius:8px; border:1px solid #2c3440; background:#0e1116; color:var(--text); font-size:16px; }
+  .status { font-size:12px; color:var(--muted); margin-top:8px; word-break:break-word; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Холдем против дилера · помощник</h1>
+  <video id="video" playsinline muted autoplay></video>
+
+  <div id="advice" class="advice">—</div>
+  <div id="sub" class="sub">Нажми «Старт» и наведи камеру на стол</div>
+
+  <div class="lbl">Твои карты</div>
+  <div id="hole" class="row"></div>
+  <div class="lbl">Стол</div>
+  <div id="board" class="row"></div>
+
+  <button id="startBtn">Старт</button>
+  <button id="scanBtn" class="secondary">Прочитать сейчас</button>
+
+  <details id="settings">
+    <summary>Настройки</summary>
+    <label for="prov">Нейросеть для чтения карт</label>
+    <select id="prov" style="width:100%;padding:10px;border-radius:8px;background:#0e1116;color:var(--text);font-size:16px;border:1px solid #2c3440">
+      <option value="gemini">Gemini</option>
+      <option value="openai">OpenAI GPT</option>
+      <option value="grok">xAI Grok</option>
+      <option value="glm">GLM (Z.ai) — бесплатно</option>
+    </select>
+    <label for="key">Ключ API (хранится только на этом телефоне)</label>
+    <input id="key" type="password" autocomplete="off" placeholder="AIza... / sk-... / xai-...">
+    <label for="model">Модель</label>
+    <input id="model" value="gemini-3.8-flash">
+    <label for="interval">Пауза между кадрами, секунд</label>
+    <input id="interval" type="number" min="1" max="10" step="0.5" value="2">
+    <button id="saveBtn" class="secondary">Сохранить</button>
+  </details>
+
+  <div id="status" class="status"></div>
+</div>
+
+<script>
+// ---------- хранилище (на iOS может быть недоступно — не падаем) ----------
+const store = {
+  get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
+  set(k,v){ try { localStorage.setItem(k,v); } catch(e){} }
+};
+const $ = id => document.getElementById(id);
+const DEF_MODEL = { openai:'gpt-6-luna', gemini:'gemini-3.8-flash', grok:'grok-4.7', glm:'glm-4.6v-flash' };
+function loadProv(){
+  const p = $('prov').value;
+  $('key').value = store.get('gk_'+p) || '';
+  $('model').value = store.get('gm_'+p) || DEF_MODEL[p];
+}
+// Быстрая настройка ссылкой: ...#gemini=КЛЮЧ&grok=КЛЮЧ — часть после # не уходит на сервер.
+// Ключи сохраняются на телефоне, а адрес сразу очищается, чтобы ключ не остался в истории.
+(function importKeysFromLink(){
+  try {
+    const h = new URLSearchParams(location.hash.slice(1));
+    let first = null;
+    for (const p of Object.keys(DEF_MODEL)) {
+      const k = (h.get(p) || '').trim();
+      if (k && k.length < 400 && /^[\x21-\x7e]+$/.test(k)) { store.set('gk_'+p, k); first = first || p; }
+    }
+    if (first) {
+      if (!store.get('gp')) store.set('gp', first);
+      history.replaceState(null, '', location.pathname + location.search);
+      setTimeout(() => setStatus('Ключи из ссылки сохранены на телефоне'), 0);
+    }
+  } catch(e) {}
+})();
+$('prov').value = store.get('gp') || 'gemini';
+loadProv();
+$('prov').onchange = () => { store.set('gp', $('prov').value); loadProv(); };
+$('interval').value = store.get('gi') || '2';
+if (!$('key').value) $('settings').open = true;
+$('saveBtn').onclick = () => {
+  const p = $('prov').value;
+  store.set('gp', p);
+  store.set('gk_'+p, $('key').value.trim());
+  store.set('gm_'+p, $('model').value.trim());
+  store.set('gi', $('interval').value);
+  setStatus('Сохранено');
+};
+
+function setStatus(t){ $('status').textContent = t; }
+
+// ---------- карты ----------
+const RANKS = '23456789TJQKA';
+const SUITS = 'shdc';
+const SUIT_SYM = { s:'♠', h:'♥', d:'♦', c:'♣' };
+const RANK_RU = { T:'10', J:'В', Q:'Д', K:'К', A:'Т' };
+const val = c => RANKS.indexOf(c[0]) + 2;
+
+function normCard(x){
+  if (typeof x !== 'string') return null;
+  let s = x.trim().replace('10','T').replace(/[♠]/,'s').replace(/[♥]/,'h').replace(/[♦]/,'d').replace(/[♣]/,'c');
+  if (s.length !== 2) return null;
+  const r = s[0].toUpperCase(), u = s[1].toLowerCase();
+  if (!RANKS.includes(r) || !SUITS.includes(u)) return null;
+  return r + u;
+}
+
+function renderCards(el, cards){
+  el.innerHTML = '';
+  if (!cards.length) { el.innerHTML = '<span class="sub">—</span>'; return; }
+  for (const c of cards) {
+    const d = document.createElement('div');
+    d.className = 'c' + ((c[1]==='h'||c[1]==='d') ? ' red' : '');
+    d.textContent = (c[0]==='T'?'10':c[0]) + SUIT_SYM[c[1]];
+    el.appendChild(d);
+  }
+}
+
+// ---------- оценка руки ----------
+function eval5(cs){
+  const v = cs.map(val).sort((a,b)=>b-a);
+  const flush = cs.every(c => c[1] === cs[0][1]);
+  const uniq = [...new Set(v)];
+  let straightHi = 0;
+  if (uniq.length === 5) {
+    if (v[0] - v[4] === 4) straightHi = v[0];
+    else if (v.join() === '14,5,4,3,2') straightHi = 5;
+  }
+  const cnt = {};
+  v.forEach(x => cnt[x] = (cnt[x]||0) + 1);
+  const groups = Object.entries(cnt).map(([k,n]) => [n, +k]).sort((a,b) => b[0]-a[0] || b[1]-a[1]);
+  let cat, kick;
+  if (straightHi && flush) { cat = 8; kick = [straightHi]; }
+  else if (groups[0][0] === 4) { cat = 7; kick = groups.map(g=>g[1]); }
+  else if (groups[0][0] === 3 && groups[1][0] === 2) { cat = 6; kick = groups.map(g=>g[1]); }
+  else if (flush) { cat = 5; kick = v; }
+  else if (straightHi) { cat = 4; kick = [straightHi]; }
+  else if (groups[0][0] === 3) { cat = 3; kick = groups.map(g=>g[1]); }
+  else if (groups[0][0] === 2 && groups[1][0] === 2) { cat = 2; kick = groups.map(g=>g[1]); }
+  else if (groups[0][0] === 2) { cat = 1; kick = groups.map(g=>g[1]); }
+  else { cat = 0; kick = v; }
+  let score = cat;
+  for (let i = 0; i < 5; i++) score = score * 16 + (kick[i] || 0);
+  return { cat, score };
+}
+
+function best7(cards){ // ровно 7 карт
+  let top = null;
+  for (let a=0;a<7;a++) for (let b=a+1;b<7;b++) {
+    const e = eval5(cards.filter((_,i)=>i!==a&&i!==b));
+    if (!top || e.score > top.score) top = e;
+  }
+  return top;
+}
+function best5of(cards){ // 5 карт ровно
+  return eval5(cards);
+}
+function groupCat(cards){ // категория для 3 карт стола (0 / пара 1 / тройка 3)
+  const cnt = {}; cards.forEach(c => cnt[c[0]] = (cnt[c[0]]||0)+1);
+  const m = Math.max(...Object.values(cnt));
+  return m === 3 ? 3 : m === 2 ? 1 : 0;
+}
+
+// ---------- стратегия Ultimate Texas Hold'em ----------
+function preflop(hole){
+  let [h, l] = hole.map(val).sort((a,b)=>b-a);
+  const suited = hole[0][1] === hole[1][1];
+  if (h === l) return h >= 3;
+  if (h === 14) return true;
+  if (h === 13) return suited || l >= 5;
+  if (h === 12) return suited ? l >= 6 : l >= 8;
+  if (h === 11) return suited ? l >= 8 : l >= 10;
+  return false;
+}
+
+function flop(hole, board){
+  const e = best5of([...hole, ...board]);
+  if (e.cat >= 2 && e.cat > groupCat(board)) return true;            // две пары и выше с участием своих карт
+  if (hole[0][0] === hole[1][0] && val(hole[0]) > 2) return true;       // карманная пара (кроме двоек)
+  if (hole.some(h => board.some(b => b[0] === h[0]))) return true;      // спрятанная пара
+  for (const s of SUITS) {                                              // флеш-дро с картой 10+ на руках
+    const all = [...hole, ...board].filter(c => c[1] === s).length;
+    if (all === 4 && hole.some(h => h[1] === s && val(h) >= 10)) return true;
+  }
+  return false;
+}
+
+const BLIND_PAY = { 9:500, 8:50, 7:10, 6:3, 5:1.5, 4:1 }; // 9 = роял
+function river(hole, board){
+  const used = new Set([...hole, ...board]);
+  const deck = [];
+  for (const r of RANKS) for (const s of SUITS) if (!used.has(r+s)) deck.push(r+s);
+  const me = best7([...hole, ...board]);
+  const myCat = (me.cat === 8 && Math.floor(me.score / 65536) % 16 === 14) ? 9 : me.cat;
+  const blindWin = BLIND_PAY[myCat] || 0;
+  let ev = 0, n = 0;
+  for (let i=0;i<deck.length;i++) for (let j=i+1;j<deck.length;j++) {
+    const d = best7([deck[i], deck[j], ...board]);
+    const qualifies = d.cat >= 1;
+    n++;
+    if (me.score > d.score) ev += 1 + (qualifies ? 1 : 0) + blindWin;
+    else if (me.score < d.score) ev += -1 - (qualifies ? 1 : 0) - 1;
+  }
+  ev /= n;
+  return ev > -2; // пас стоит ровно -2 (анте + блайнд)
+}
+
+// ---------- голос ----------
+let voiceReady = false;
+function speak(t){
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(t);
+    u.lang = 'ru-RU'; u.rate = 1.1;
+    speechSynthesis.speak(u);
+  } catch(e){}
+}
+
+// ---------- решение ----------
+let lastKey = '', pendingKey = '', handBet = {};
+function decide(hole, board){
+  const hk = [...hole].sort().join('');
+  const stage = board.length;
+  const key = hk + '|' + board.join('');
+  if (!(hk in handBet) && Object.keys(handBet).length) handBet = {};
+  // требуем одинаковое чтение два раза подряд — защита от ошибок распознавания
+  if (key !== pendingKey) { pendingKey = key; $('sub').textContent = 'Проверяю…'; return; }
+  if (key === lastKey) return;
+  lastKey = key;
+
+  let text, cls, say, sub = '';
+  if (handBet[hk] !== undefined && handBet[hk] !== 99 && handBet[hk] < stage) {
+    text = 'Жди'; cls = 'check'; say = 'Ставка уже сделана, жди'; sub = 'Ты уже поставил в этой раздаче';
+  } else if (stage === 0) {
+    const b = preflop(hole);
+    text = b ? '4× ставка' : 'Чек'; cls = b ? 'bet' : 'check'; say = b ? 'Ставь четыре икса' : 'Чек';
+    handBet[hk] = b ? 0 : 99;
+  } else if (stage === 3) {
+    const b = flop(hole, board);
+    text = b ? '2× ставка' : 'Чек'; cls = b ? 'bet' : 'check'; say = b ? 'Ставь два икса' : 'Чек';
+    if (b) handBet[hk] = 3;
+  } else if (stage === 5) {
+    const b = river(hole, board);
+    text = b ? '1× ставка' : 'Пас'; cls = b ? 'bet' : 'fold'; say = b ? 'Ставь один икс' : 'Пас';
+  } else {
+    text = '—'; cls = ''; say = ''; sub = 'Жду 0, 3 или 5 карт на столе';
+  }
+  $('advice').textContent = text;
+  $('advice').className = 'advice ' + cls;
+  $('sub').textContent = sub || ('Этап: ' + (stage===0?'до флопа':stage===3?'флоп':'ривер'));
+  if (say) speak(say);
+}
+
+// ---------- камера и нейросеть ----------
+const PROMPT = `You see a photo of a computer monitor showing a casino poker table (Ultimate Texas Hold'em: player vs dealer) in GTA 5.
+Find:
+1) "hole": the LOCAL PLAYER's own two face-up cards (usually large, at the bottom or center-bottom of the screen). Ignore other players' and the dealer's cards.
+2) "board": the face-up community cards in the middle of the table (0, 3 or 5 cards).
+Card format: rank from 2 3 4 5 6 7 8 9 T J Q K A plus suit s h d c. Example: "Ah", "Td", "7c".
+If you cannot clearly read a card, do not guess: return empty arrays.
+Reply ONLY with JSON: {"hole":["..",".."],"board":[...]}`;
+
+const video = $('video');
+const canvas = document.createElement('canvas');
+let running = false, busy = false, timer = null;
+
+async function startCamera(){
+  const s = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:{ ideal:'environment' }, width:{ ideal:1920 } }, audio:false });
+  video.srcObject = s;
+  await video.play();
+}
+
+function grab(){
+  const w = 1024, h = Math.round(video.videoHeight / video.videoWidth * w) || 768;
+  canvas.width = w; canvas.height = h;
+  canvas.getContext('2d').drawImage(video, 0, 0, w, h);
+  return canvas.toDataURL('image/jpeg', 0.75).split(',')[1];
+}
+
+async function scan(){
+  if (busy) return;               // не шлём новый кадр, пока не пришёл ответ на прошлый
+  const key = $('key').value.trim();
+  if (!key) { setStatus('Вставь ключ API в настройках'); $('settings').open = true; return; }
+  if (!video.videoWidth) return;
+  busy = true;
+  const prov = $('prov').value;
+  const model = $('model').value.trim() || DEF_MODEL[prov];
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const t0 = performance.now();
+    const img = grab();
+    let res;
+    if (prov !== 'gemini') {
+      const url = {
+        openai:'https://api.openai.com/v1/chat/completions',
+        grok:'https://api.x.ai/v1/chat/completions',
+        glm:'https://api.z.ai/api/paas/v4/chat/completions'
+      }[prov];
+      const body = {
+        model,
+        messages:[{ role:'user', content:[
+          { type:'text', text: PROMPT },
+          { type:'image_url', image_url:{ url:'data:image/jpeg;base64,' + img } }
+        ]}]
+      };
+      if (prov === 'glm') body.thinking = { type:'disabled' };   // без долгого «раздумья», как в Otus
+      if (prov === 'openai') { body.response_format = { type:'json_object' }; body.messages[0].content[1].image_url.detail = 'high'; }
+      res = await fetch(url, {
+        method:'POST', signal: ctrl.signal,
+        headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + key },
+        body: JSON.stringify(body)
+      });
+    } else {
+      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method:'POST', signal: ctrl.signal,
+        headers:{ 'Content-Type':'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({
+          contents:[{ parts:[ { text: PROMPT }, { inline_data:{ mime_type:'image/jpeg', data: img } } ] }],
+          generationConfig:{ temperature:0, responseMimeType:'application/json' }
+        })
+      });
+    }
+    if (!res.ok) { setStatus('Ошибка ' + res.status + ': ' + (await res.text()).slice(0,200)); return; }
+    const data = await res.json();
+    const txt = prov !== 'gemini'
+      ? (data?.choices?.[0]?.message?.content || '')
+      : (data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '');
+    let parsed;
+    try { parsed = JSON.parse(txt.replace(/```json|```/g,'').trim()); } catch(e) { setStatus('Не понял ответ: ' + txt.slice(0,120)); return; }
+    const hole = (parsed.hole || []).map(normCard).filter(Boolean);
+    const board = (parsed.board || []).map(normCard).filter(Boolean);
+    setStatus('Ответ за ' + Math.round(performance.now() - t0) + ' мс');
+    const all = [...hole, ...board];
+    const valid = hole.length === 2 && [0,3,5].includes(board.length) && new Set(all).size === all.length;
+    renderCards($('hole'), hole);
+    renderCards($('board'), board);
+    if (!valid) { $('sub').textContent = 'Не вижу карты чётко — поправь камеру'; pendingKey = ''; return; }
+    decide(hole, board);
+  } catch(e) {
+    setStatus(e.name === 'AbortError' ? 'Нейросеть долго не отвечает' : 'Ошибка: ' + e.message);
+  } finally {
+    clearTimeout(to); busy = false;
+  }
+}
+
+$('startBtn').onclick = async () => {
+  if (running) {
+    running = false; clearInterval(timer);
+    $('startBtn').textContent = 'Старт';
+    return;
+  }
+  speak(' '); // разблокировка голоса на iOS — нужен тап
+  try { await startCamera(); } catch(e) { setStatus('Камера не включилась: ' + e.message + '. Страница должна открываться по https.'); return; }
+  running = true;
+  $('startBtn').textContent = 'Стоп';
+  const sec = Math.max(1, parseFloat($('interval').value) || 2);
+  timer = setInterval(scan, sec * 1000);
+  scan();
+};
+$('scanBtn').onclick = async () => {
+  if (!video.srcObject) { try { await startCamera(); } catch(e) { setStatus('Камера: ' + e.message); return; } }
+  pendingKey = ''; lastKey = '';
+  scan(); setTimeout(scan, 1500);
+};
+</script>
+</body>
+</html>
