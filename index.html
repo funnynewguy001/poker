@@ -48,17 +48,19 @@
     <summary>Настройки</summary>
     <label for="prov">Нейросеть для чтения карт</label>
     <select id="prov" style="width:100%;padding:10px;border-radius:8px;background:#0e1116;color:var(--text);font-size:16px;border:1px solid #2c3440">
+      <option value="cerebras">Cerebras · Qwen 3.8 (как в Otus)</option>
+      <option value="groq">Groq · Qwen 3.8</option>
       <option value="gemini">Gemini</option>
       <option value="openai">OpenAI GPT</option>
       <option value="grok">xAI Grok</option>
       <option value="glm">GLM (Z.ai) — бесплатно</option>
     </select>
-    <label for="key">Ключ API (хранится только на этом телефоне)</label>
-    <input id="key" type="password" autocomplete="off" placeholder="AIza... / sk-... / xai-...">
+    <label for="key">Ключ API (хранится только на этом телефоне; несколько — через запятую)</label>
+    <input id="key" type="password" autocomplete="off" placeholder="csk-... (можно несколько через запятую)">
     <label for="model">Модель</label>
-    <input id="model" value="gemini-3.8-flash">
+    <input id="model" value="qwen-3.8-27b">
     <label for="interval">Пауза между кадрами, секунд</label>
-    <input id="interval" type="number" min="1" max="10" step="0.5" value="2">
+    <input id="interval" type="number" min="1" max="10" step="0.5" value="1">
     <button id="saveBtn" class="secondary">Сохранить</button>
   </details>
 
@@ -72,7 +74,7 @@ const store = {
   set(k,v){ try { localStorage.setItem(k,v); } catch(e){} }
 };
 const $ = id => document.getElementById(id);
-const DEF_MODEL = { openai:'gpt-6-luna', gemini:'gemini-3.8-flash', grok:'grok-4.7', glm:'glm-4.6v-flash' };
+const DEF_MODEL = { cerebras:'qwen-3.8-27b', groq:'qwen/qwen3.8-27b', openai:'gpt-6-luna', gemini:'gemini-3.8-flash', grok:'grok-4.7', glm:'glm-4.6v-flash' };
 function loadProv(){
   const p = $('prov').value;
   $('key').value = store.get('gk_'+p) || '';
@@ -89,16 +91,16 @@ function loadProv(){
       if (k && k.length < 400 && /^[\x21-\x7e]+$/.test(k)) { store.set('gk_'+p, k); first = first || p; }
     }
     if (first) {
-      if (!store.get('gp')) store.set('gp', first);
+      store.set('gp', first);   // ссылка задаёт, какой ИИ включить
       history.replaceState(null, '', location.pathname + location.search);
       setTimeout(() => setStatus('Ключи из ссылки сохранены на телефоне'), 0);
     }
   } catch(e) {}
 })();
-$('prov').value = store.get('gp') || 'gemini';
+$('prov').value = store.get('gp') || 'cerebras';
 loadProv();
 $('prov').onchange = () => { store.set('gp', $('prov').value); loadProv(); };
-$('interval').value = store.get('gi') || '2';
+$('interval').value = store.get('gi') || '1';
 if (!$('key').value) $('settings').open = true;
 $('saveBtn').onclick = () => {
   const p = $('prov').value;
@@ -284,7 +286,7 @@ Reply ONLY with JSON: {"hole":["..",".."],"board":[...]}`;
 
 const video = $('video');
 const canvas = document.createElement('canvas');
-let running = false, busy = false, timer = null;
+let running = false, busy = false, timer = null, keyIdx = -1;
 
 async function startCamera(){
   const s = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:{ ideal:'environment' }, width:{ ideal:1920 } }, audio:false });
@@ -301,10 +303,12 @@ function grab(){
 
 async function scan(){
   if (busy) return;               // не шлём новый кадр, пока не пришёл ответ на прошлый
-  const key = $('key').value.trim();
-  if (!key) { setStatus('Вставь ключ API в настройках'); $('settings').open = true; return; }
+  const keys = $('key').value.split(',').map(k => k.trim()).filter(Boolean);
+  if (!keys.length) { setStatus('Вставь ключ API в настройках'); $('settings').open = true; return; }
   if (!video.videoWidth) return;
   busy = true;
+  keyIdx = (keyIdx + 1) % keys.length;
+  let key = keys[keyIdx];
   const prov = $('prov').value;
   const model = $('model').value.trim() || DEF_MODEL[prov];
   const ctrl = new AbortController();
@@ -315,6 +319,8 @@ async function scan(){
     let res;
     if (prov !== 'gemini') {
       const url = {
+        cerebras:'https://api.cerebras.ai/v1/chat/completions',
+        groq:'https://api.groq.com/openai/v1/chat/completions',
         openai:'https://api.openai.com/v1/chat/completions',
         grok:'https://api.x.ai/v1/chat/completions',
         glm:'https://api.z.ai/api/paas/v4/chat/completions'
@@ -326,13 +332,26 @@ async function scan(){
           { type:'image_url', image_url:{ url:'data:image/jpeg;base64,' + img } }
         ]}]
       };
+      if (prov === 'cerebras') { body.temperature = 0; body.reasoning_effort = 'none'; }
+      if (prov === 'groq') { body.reasoning_effort = 'none'; body.temperature = 0; }   // без «раздумий» — быстрее
       if (prov === 'glm') body.thinking = { type:'disabled' };   // без долгого «раздумья», как в Otus
       if (prov === 'openai') { body.response_format = { type:'json_object' }; body.messages[0].content[1].image_url.detail = 'high'; }
-      res = await fetch(url, {
+      const send = () => fetch(url, {
         method:'POST', signal: ctrl.signal,
-        headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + key },
+        headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + keys[keyIdx] },
         body: JSON.stringify(body)
       });
+      res = await send();
+      // модель не приняла параметр «без раздумий» — повторяем без него
+      if (res.status === 400 && (body.reasoning_effort || body.thinking)) {
+        delete body.reasoning_effort; delete body.thinking;
+        res = await send();
+      }
+      // упёрлись в лимит одного ключа — пробуем остальные по кругу
+      for (let n = 1; res.status === 429 && n < keys.length; n++) {
+        keyIdx = (keyIdx + 1) % keys.length;
+        res = await send();
+      }
     } else {
       res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
         method:'POST', signal: ctrl.signal,
@@ -348,8 +367,10 @@ async function scan(){
     const txt = prov !== 'gemini'
       ? (data?.choices?.[0]?.message?.content || '')
       : (data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '');
+    const clean = txt.replace(/<think>[\s\S]*?<\/think>/g,'').replace(/```json|```/g,'').trim();
+    const m = clean.match(/\{[\s\S]*\}/);
     let parsed;
-    try { parsed = JSON.parse(txt.replace(/```json|```/g,'').trim()); } catch(e) { setStatus('Не понял ответ: ' + txt.slice(0,120)); return; }
+    try { parsed = JSON.parse(m ? m[0] : clean); } catch(e) { setStatus('Не понял ответ: ' + txt.slice(0,120)); return; }
     const hole = (parsed.hole || []).map(normCard).filter(Boolean);
     const board = (parsed.board || []).map(normCard).filter(Boolean);
     setStatus('Ответ за ' + Math.round(performance.now() - t0) + ' мс');
@@ -376,7 +397,7 @@ $('startBtn').onclick = async () => {
   try { await startCamera(); } catch(e) { setStatus('Камера не включилась: ' + e.message + '. Страница должна открываться по https.'); return; }
   running = true;
   $('startBtn').textContent = 'Стоп';
-  const sec = Math.max(1, parseFloat($('interval').value) || 2);
+  const sec = Math.max(1, parseFloat($('interval').value) || 1);
   timer = setInterval(scan, sec * 1000);
   scan();
 };
